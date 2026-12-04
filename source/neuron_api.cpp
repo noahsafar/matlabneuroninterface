@@ -1,7 +1,22 @@
-// compile via: mex CXXFLAGS="-std=c++17" neuron_api.cpp
+// compile from the parent folder via (run setenv('MACOSX_DEPLOYMENT_TARGET','12.0') first on macOS):
+// mex CXXFLAGS="-std=c++17" source/neuron_api.cpp
+
+#ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
+    #define NOMINMAX
+#endif
+
 #include "mex.h"
+#if defined(__has_include) && __has_include("neuronapi.h")
+// Found on the include path, e.g. -I<site-packages>/neuron/.data/include (CI).
+#include "neuronapi.h"
+#elif defined(_WIN32)
+#include "C:\nrn\include\neuronapi.h"
+#else
 #include "/usr/local/include/neuronapi.h"
+#endif
 #include <stdio.h>
+#include <cstdlib>
 #include <array>
 #include <tuple>
 #include <unordered_map>
@@ -9,12 +24,13 @@
 #include <vector>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 
 #ifdef _WIN32
     #include <windows.h>
     #define DLL_HANDLE HMODULE
-    #define DLL_LOAD(name) LoadLibrary(name)
+    #define DLL_LOAD(name) LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
     #define DLL_GET_PROC(handle, name) GetProcAddress(handle, name)
     #define DLL_FREE(handle) FreeLibrary(handle)
     #define DLL_ERROR() "Error loading library"
@@ -22,6 +38,9 @@
     #include <dlfcn.h>
     #define DLL_HANDLE void*
     #define DLL_LOAD(name) dlopen(name, RTLD_NOW)
+    // RTLD_GLOBAL promotes the library's symbols into the global namespace so
+    // that subsequently dlopen'd libraries (e.g. libnrniv) can resolve them.
+    #define DLL_LOAD_GLOBAL(name) dlopen(name, RTLD_NOW | RTLD_GLOBAL)
     #define DLL_GET_PROC(handle, name) dlsym(handle, name)
     #define DLL_FREE(handle) dlclose(handle)
     #define DLL_ERROR() dlerror()
@@ -82,6 +101,7 @@ char* (*nrn_gargstr_)(int) = nullptr;
 void (*nrn_hoc_ret_)(void) = nullptr;
 double (*hoc_xpop_)(void) = nullptr;
 void (*nrn_function_call_)(Symbol* sym, int narg) = nullptr;
+int (*nrn_function_call_nothrow_)(Symbol* sym, int narg, char*, size_t) = nullptr;
 void (*nrn_hoc_call_)(char const* command) = nullptr;
 
 // --- Object-related functions ---
@@ -90,6 +110,7 @@ void (*nrn_object_unref_)(Object*) = nullptr;
 char const* (*nrn_class_name_)(const Object*) = nullptr;
 Symbol* (*nrn_method_symbol_)(Object*, char const* const) = nullptr;
 void (*nrn_method_call_)(Object*, Symbol*, int) = nullptr;
+int (*nrn_method_call_nothrow_)(Object*, Symbol*, int, char*, size_t) = nullptr;
 bool (*nrn_prop_exists_)(const Object*) = nullptr;
 
 // --- Vector-related functions ---
@@ -487,7 +508,8 @@ void nrnmatlab() {
 
 // Register nrnmatlab function in hoc.
 void setup_nrnmatlab(const mxArray* prhs[], mxArray* plhs[]) {
-    nrn_register_function_(nrnmatlab, "nrnmatlab", 280);
+    int registration_type = static_cast<int>(mxGetScalar(prhs[1]));
+    nrn_register_function_(nrnmatlab, "nrnmatlab", registration_type);
 }
 
 // Used as hoc function with void return type and instance_id: string.
@@ -507,9 +529,10 @@ void create_FInitializeHandler(const mxArray* prhs[], mxArray* plhs[]) {
     int type = static_cast<int>(mxGetScalar(prhs[1]));
     std::string func_name = getStringFromMxArray(prhs[2]);
     std::string instance_id = getStringFromMxArray(prhs[3]);
+    int registration_type = static_cast<int>(mxGetScalar(prhs[4]));
 
     // Register the callback in hoc
-    nrn_register_function_(finitialize_callback, func_name.c_str(), 280);
+    nrn_register_function_(finitialize_callback, func_name.c_str(), registration_type);
 
     // Create hoc command for calling the callback with instance_id
     std::string command = func_name + "(\"" + instance_id + "\")";
@@ -527,9 +550,13 @@ void create_FInitializeHandler(const mxArray* prhs[], mxArray* plhs[]) {
 
 
 void nrn_function_call(const mxArray* prhs[], mxArray* plhs[]) {
+    char error_buffer[256];
     auto [name, narg] = extractParams<std::string, int>(prhs, 1);
     auto sym = nrn_symbol_(name.c_str());
-    nrn_function_call_(sym, narg);
+    int returnval = nrn_function_call_nothrow_(sym, narg, error_buffer, sizeof(error_buffer));
+    if (returnval) {
+        mexErrMsgIdAndTxt("neuron_api:exception", "nrn_function_call failed: %s\n", error_buffer);
+    }
 }
 
 void nrn_object_new(const mxArray* prhs[], mxArray* plhs[]) {
@@ -622,12 +649,16 @@ void nrn_set_value(const mxArray* prhs[], mxArray* plhs[]) {
 }
 
 void nrn_method_call(const mxArray* prhs[], mxArray* plhs[]) {
+    char error_buffer[256];
     auto obj_ptr = static_cast<uint64_t>(mxGetScalar(prhs[1]));
     Object* obj = reinterpret_cast<Object*>(obj_ptr);
     auto sym_ptr = static_cast<uint64_t>(mxGetScalar(prhs[2]));
     Symbol* method_sym = reinterpret_cast<Symbol*>(sym_ptr);
     int narg = (int) mxGetScalar(prhs[3]);
-    nrn_method_call_(obj, method_sym, narg);
+    int returnval = nrn_method_call_nothrow_(obj, method_sym, narg, error_buffer, sizeof(error_buffer));
+    if (returnval) {
+        mexErrMsgIdAndTxt("neuron_api:exception", "nrn_method_call failed: %s\n", error_buffer);
+    }
 }
 
 void nrn_vector_data(const mxArray* prhs[], mxArray* plhs[]) {
@@ -662,15 +693,65 @@ void nrn_object_pop(const mxArray* prhs[], mxArray* plhs[]) {
     *(uint64_t*)mxGetData(plhs[0]) = reinterpret_cast<uint64_t>(obj);
 }
 
+void nrn_create_string_stack(const mxArray*[], mxArray* plhs[]) {
+    auto* stack = new std::vector<char*>();
+    plhs[0] = mxCreateNumericMatrix(1, 1, mxUINT64_CLASS, mxREAL);
+    *((uint64_t*)mxGetData(plhs[0])) = reinterpret_cast<uint64_t>(stack);
+}
+
 void nrn_str_push(const mxArray* prhs[], mxArray* plhs[]) {
-    // This is a memory leak and we can only have one string at a time on the stack
-    // Allocate a static buffer to hold the string pointer
-    static char* str = nullptr;
-    static std::string temp_str;
-    temp_str = getStringFromMxArray(prhs[1]);
-    str = const_cast<char*>(temp_str.c_str());
-    nrn_str_push_(&str);
-    // Do not call mxFree(str); here!
+    // Two cases:
+    // Case 1: nrn_str_push(value) - no string stack, use old static method
+    // Case 2: nrn_str_push(string_stack, value) - use string stack
+    
+    if (prhs[1] == nullptr || mxGetNumberOfElements(prhs[1]) != 1 || !mxIsUint64(prhs[1])) {
+        // Case 1: use simple static approach
+        static char* str = nullptr;
+        static std::string temp_str;
+        temp_str = getStringFromMxArray(prhs[1]);
+        str = const_cast<char*>(temp_str.c_str());
+        nrn_str_push_(&str);
+        return;
+    }
+    
+    // Case 2: use string stack
+    auto* stack = reinterpret_cast<std::vector<char*>*>(
+        *((uint64_t*)mxGetData(prhs[1])));
+
+    // Create new string for each push
+    std::string temp_str = getStringFromMxArray(prhs[2]);
+    
+    // Allocate memory
+    char* str = new char[temp_str.length() + 1];
+    std::strcpy(str, temp_str.c_str());
+    
+    // Reserve enough space
+    if (stack->capacity() < stack->size() + 1) {
+        stack->reserve(stack->size() + 20);
+    }
+    
+    // Add to stack to keep alive
+    stack->push_back(str);
+    
+    // Get index of element
+    size_t index = stack->size() - 1;
+    
+    // Pass pointer to element at this index
+    nrn_str_push_(&((*stack)[index]));
+}
+
+void nrn_reset_string_stack(const mxArray* prhs[], mxArray* plhs[]) {
+    if (prhs[1] == nullptr || !mxIsUint64(prhs[1]) || mxGetNumberOfElements(prhs[1]) != 1) {
+        mexErrMsgIdAndTxt("nrn_reset_string_stack:InvalidInput", "Input must be a uint64 pointer to string stack.");
+        return;
+    }
+    auto* stack = reinterpret_cast<std::vector<char*>*>(
+        *((uint64_t*)mxGetData(prhs[1])));
+    // Free all allocated strings
+    for (char* str : *stack) {
+        delete[] str;
+    }
+    stack->clear();
 }
 
 void nrn_object_push(const mxArray* prhs[], mxArray* plhs[]) {
@@ -1017,12 +1098,16 @@ void nrnref_get_n_elements(const mxArray* prhs[], mxArray* plhs[]) {
 }
 
 void nrnref_get_name(const mxArray* prhs[], mxArray* plhs[]) {
+    char error_buffer[256];
     auto ref_ptr = static_cast<uint64_t>(mxGetScalar(prhs[1]));
     NrnRef* ref = reinterpret_cast<NrnRef*>(ref_ptr);
 
     if (ref->ref_class == NrnRef::RefClass::Vector) {
-        // For Vectors, call label function to get the name
-        nrn_method_call_(ref->obj, nrn_method_symbol_(ref->obj, "label"), 0);
+            // For Vectors, call label function to get the name
+        int returnval = nrn_method_call_nothrow_(ref->obj, nrn_method_symbol_(ref->obj, "label"), 0, error_buffer, sizeof(error_buffer));
+        if (returnval) {
+            mexErrMsgIdAndTxt("neuron_api:exception", "nrnref_get_name failed: %s\n", error_buffer);
+        }
         char** result = nrn_str_pop_();
         plhs[0] = mxCreateString(*result);
     }
@@ -1155,6 +1240,13 @@ void nrn_symbol_type(const mxArray* prhs[], mxArray* plhs[]) {
     Symbol* sym = reinterpret_cast<Symbol*>(sym_ptr);
     int type = nrn_symbol_type_(sym);
     plhs[0] = mxCreateDoubleScalar(static_cast<double>(type));
+}
+
+void nrn_symbol_subtype(const mxArray* prhs[], mxArray* plhs[]) {
+    auto sym_ptr = static_cast<uint64_t>(mxGetScalar(prhs[1]));
+    Symbol* sym = reinterpret_cast<Symbol*>(sym_ptr);
+    int subtype = nrn_symbol_subtype_(sym);
+    plhs[0] = mxCreateDoubleScalar(static_cast<double>(subtype));
 }
 
 void nrn_symbol(const mxArray* prhs[], mxArray* plhs[]) {
@@ -1374,21 +1466,69 @@ void nrn_distance(const mxArray* prhs[], mxArray* plhs[]) {
 
 
 
+// Set a variable in this process's C environment, where libnrniv reads it.
+static void set_process_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+static bool is_load_call(int nrhs, const mxArray* prhs[]) {
+    return nrhs >= 4 && getStringFromMxArray(prhs[0]) == "load";
+}
+
 void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
     if (!neuron_handle) {
+        // Library paths, in order of preference:
+        // 1. NRN_LIBNRNIV / NRN_LIBMODLREG from the environment MATLAB
+        //    started with: an explicit override.
+        // 2. neuron_api('load', libnrniv, libmodlreg, neuronhome), which
+        //    neuron.launch() uses for the NEURON bundled in a packaged toolbox
+        //    (File Exchange / MATLAB Online). NEURONHOME and HOC_LIBRARY_PATH
+        //    are set here, in the C environment libnrniv reads.
+        // 3. The literal paths below, which install.sh rewrites, so a local
+        //    install behaves as before.
+        const char* nrniv_override = std::getenv("NRN_LIBNRNIV");
+        const bool has_override = nrniv_override && *nrniv_override;
+        std::string nrniv_arg, modlreg_arg;
+        if (!has_override && is_load_call(nrhs, prhs)) {
+            nrniv_arg = getStringFromMxArray(prhs[1]);
+            modlreg_arg = getStringFromMxArray(prhs[2]);
+            std::string neuron_home = getStringFromMxArray(prhs[3]);
+            if (!neuron_home.empty()) {
+                set_process_env("NEURONHOME", neuron_home);
+                set_process_env("HOC_LIBRARY_PATH", neuron_home + "/lib/hoc");
+            }
+        }
+        const char* modlreg_env = !modlreg_arg.empty() ? modlreg_arg.c_str() : std::getenv("NRN_LIBMODLREG");
+        const char* nrniv_env = !nrniv_arg.empty() ? nrniv_arg.c_str() : nrniv_override;
+        const bool use_modlreg_env = modlreg_env && *modlreg_env;
+        const bool use_nrniv_env = nrniv_env && *nrniv_env;
+
         #ifndef _WIN32
-        // Load the wrapper library first
-        DLL_HANDLE wrapper_handle = DLL_LOAD("libmodlreg.dylib");
+        // Load the wrapper library first, with RTLD_GLOBAL so modl_reg and any
+        // other symbols it defines are visible when libnrniv is loaded next.
+        DLL_HANDLE wrapper_handle = use_modlreg_env ? DLL_LOAD_GLOBAL(modlreg_env) : DLL_LOAD_GLOBAL("libmodlreg.dylib");
         if (!wrapper_handle) {
-            mexErrMsgIdAndTxt("load_neuron:loadFailure", "Failed to load libmodlreg.dylib: %s", DLL_ERROR());
+            mexErrMsgIdAndTxt("load_neuron:loadFailure", "Failed to load libmodlreg: %s", DLL_ERROR());
             return;
         }
         #endif
-    
+
         // Load the NEURON library next
-        neuron_handle = DLL_LOAD("/usr/local/lib/libnrniv.dylib");
+        #ifndef _WIN32
+        neuron_handle = use_nrniv_env ? DLL_LOAD(nrniv_env) : DLL_LOAD("/usr/local/lib/libnrniv.dylib");
+        #else
+        neuron_handle = use_nrniv_env ? DLL_LOAD(nrniv_env) : DLL_LOAD("c:\\nrn\\bin\\libnrniv.dll");
+        #endif
         if (!neuron_handle) {
+            #ifdef _WIN32
+            mexErrMsgIdAndTxt("load_neuron:loadFailure", "Failed to load libnrniv.dll: %s", DLL_ERROR());
+            #else
             mexErrMsgIdAndTxt("load_neuron:loadFailure", "Failed to load libnrniv.dylib: %s", DLL_ERROR());
+            #endif
             //DLL_FREE(wrapper_handle);  // Clean up before returning
             //DLL_FREE(neuron_handle);
             return;
@@ -1443,7 +1583,8 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
         nrn_register_function_ = (void (*)(void (*)(), const char*, int)) DLL_GET_PROC(neuron_handle, "nrn_register_function");
         nrn_gargstr_ = (char* (*)(int)) DLL_GET_PROC(neuron_handle, "nrn_gargstr");  // TODO get rid of name mangling
         nrn_hoc_ret_ = (void (*)(void)) DLL_GET_PROC(neuron_handle, "nrn_hoc_ret");  // TODO get rid of name mangling
-        nrn_function_call_ = (void(*)(Symbol*,int)) DLL_GET_PROC(neuron_handle, "nrn_function_call");
+        nrn_function_call_ = (void (*)(Symbol *, int))DLL_GET_PROC(neuron_handle, "nrn_function_call");
+        nrn_function_call_nothrow_ = (int (*)(Symbol *, int, char *, size_t))DLL_GET_PROC(neuron_handle, "nrn_function_call_nothrow"); // HERE
         function_map["nrn_function_call"] = nrn_function_call;
         nrn_double_pop_ = (double (*)(void)) DLL_GET_PROC(neuron_handle, "nrn_double_pop");
         function_map["nrn_double_pop"] = nrn_double_pop;
@@ -1460,7 +1601,8 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
         function_map["nrn_get_value"] = nrn_get_value;
         nrn_symbol_dataptr_ = (double* (*)(Symbol*)) DLL_GET_PROC(neuron_handle, "nrn_symbol_dataptr");
         function_map["nrn_set_value"] = nrn_set_value;
-        nrn_method_call_ = (void (*)(Object*, Symbol*, int)) DLL_GET_PROC(neuron_handle, "nrn_method_call");
+        nrn_method_call_ = (void (*)(Object *, Symbol *, int))DLL_GET_PROC(neuron_handle, "nrn_method_call");
+        nrn_method_call_nothrow_ = (int (*)(Object *, Symbol *, int, char *, size_t))DLL_GET_PROC(neuron_handle, "nrn_method_call_nothrow");
         function_map["nrn_method_call"] = nrn_method_call;
         nrn_vector_data_ = (double* (*)(Object*)) DLL_GET_PROC(neuron_handle, "nrn_vector_data");
         function_map["nrn_vector_data"] = nrn_vector_data;
@@ -1533,6 +1675,7 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
         nrn_get_plotshape_high_ = (float (*)(ShapePlotInterface*)) DLL_GET_PROC(neuron_handle, "nrn_get_plotshape_high");
         function_map["nrn_get_plotshape_high"] = nrn_get_plotshape_high;
         function_map["nrn_symbol_type"] = nrn_symbol_type;
+        function_map["nrn_symbol_subtype"] = nrn_symbol_subtype;
         function_map["nrn_symbol"] = nrn_symbol;
         function_map["nrn_get_plotshape_varname"] = nrn_get_plotshape_varname;
         nrn_symbol_array_length_ = (int (*)(Symbol*)) DLL_GET_PROC(neuron_handle, "nrn_symbol_array_length");
@@ -1587,6 +1730,8 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
         function_map["nrn_prop_exists"] = nrn_prop_exists;
         nrn_distance_ = (double (*)(Section*, double, Section*, double)) DLL_GET_PROC(neuron_handle, "nrn_distance");
         function_map["nrn_distance"] = nrn_distance;
+        function_map["nrn_create_string_stack"] = nrn_create_string_stack;
+        function_map["nrn_reset_string_stack"] = nrn_reset_string_stack;
 
         if (!nrn_cas_) {
              mexErrMsgIdAndTxt("NEURON:OutdatedAPI",
@@ -1603,7 +1748,10 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
     }
     if (nrhs) {
         std::string name = getStringFromMxArray(prhs[0]);
-        
+        if (name == "load") {
+            return;  // handled above on the first call; later calls are no-ops
+        }
+
         auto item = function_map.find(name);
         if (item != function_map.end()) {
             // call it

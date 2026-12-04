@@ -17,7 +17,11 @@ classdef Session < dynamicprops
         % Initialize the NEURON session, if it has not been initialized before.
         %   Session()
             self = self@dynamicprops;
-            neuron_api('setup_nrnmatlab');
+            type_codes = neuron.TypeCodes.instance();
+            if isnan(type_codes.FUN_BLTIN)
+                error('Could not discover FUN_BLTIN type code needed for setup_nrnmatlab registration.');
+            end
+            neuron_api('setup_nrnmatlab', type_codes.FUN_BLTIN);
             self.fill_dynamic_props();
             self.null = clib.type.nullptr;
             self.nrnmatlab_ready = true;
@@ -27,6 +31,7 @@ classdef Session < dynamicprops
         function fill_dynamic_props(self)
         % Fill var_list, fn_double_list, fn_string_list, object_list with dynamic variables, functions and objects.
         %   fill_dynamic_props()
+            type_codes = neuron.TypeCodes.instance();
             arr = split(neuron_api('get_nrn_functions'), ";");
             call_list = arr(1:end-1);
             % disp(call_list);
@@ -43,43 +48,29 @@ classdef Session < dynamicprops
             for i=1:length(call_list)
                 f = split(call_list(i), ":");
                 f_types = split(f(2), "-");
-                f_type = f_types{1};
-                f_subtype = f_types{2};
+                f_type = str2double(f_types{1});
+                f_subtype = str2double(f_types{2});
                 % Depending on the NEURON type (f_type, f_subtype), we add
                 % the variable/function as a property (by adding it with 
                 % self.addprop) or as a method (by adding it to one of the 
                 % various self.*_list arrays).
-                switch f_type
-                    case "263"  % Properties with get/set functionality.
-                        if f_subtype == "1" % int variable
-                            if ~isprop(self, f{1})
-                                self.var_list = [self.var_list f{1}];
-                                p = self.addprop(f{1});
-                                p.GetMethod = @(self)get_prop(self, f{1});
-                                p.SetMethod = @(self, value)set_prop(self, f{1}, value);
-                            end
-                        elseif f_subtype == "2" % double variable
-                            if ~isprop(self, f{1})
-                                self.var_list = [self.var_list f{1}];
-                                p = self.addprop(f{1});
-                                p.GetMethod = @(self)get_prop(self, f{1});
-                                p.SetMethod = @(self, value)set_prop(self, f{1}, value);
-                            end
+                if f_type == type_codes.VAR
+                    if f_subtype == type_codes.USERINT || f_subtype == type_codes.USERDOUBLE
+                        if ~isprop(self, f{1})
+                            self.var_list = [self.var_list f{1}];
+                            p = self.addprop(f{1});
+                            p.GetMethod = @(self)get_prop(self, f{1});
+                            p.SetMethod = @(self, value)set_prop(self, f{1}, value);
                         end
-                    case "264" % HOC function returning a double (e.g., abs)
-                        self.fn_double_list = [self.fn_double_list f{1}];
-                    case "271" % HOC procedures (returning nothing)
-                        self.fn_void_list = [self.fn_void_list f{1}];
-                    case "280" % function returning a double,  e.g. n3d
-                        self.fn_double_list = [self.fn_double_list f{1}];
-                    case "295" % function returning a string, e.g., secname
-                        self.fn_string_list = [self.fn_string_list f{1}];
-                    case "325" % object (e.g., Vector, PlotShape, RangeVarPlot)
-                        self.object_list = [self.object_list f{1}];
-                    otherwise
-                        % We ignore all other types; they will either be
-                        % implemented at a later point, or they are internal 
-                        % NEURON types that we do not need to interface with.
+                    end
+                elseif f_type == type_codes.BLTIN || f_type == type_codes.FUN_BLTIN || f_type == type_codes.FUNCTION
+                    self.fn_double_list = [self.fn_double_list f{1}];
+                elseif f_type == type_codes.PROCEDURE
+                    self.fn_void_list = [self.fn_void_list f{1}];
+                elseif f_type == type_codes.STRINGFUNC
+                    self.fn_string_list = [self.fn_string_list f{1}];
+                elseif f_type == type_codes.TEMPLATE
+                    self.object_list = [self.object_list f{1}];
                 end
             end
         end
@@ -105,7 +96,7 @@ classdef Session < dynamicprops
                         [varargout{1:nargout}] = neuron.Section(name);
                     elseif (func == "FInitializeHandler")
                         [varargout{1:nargout}] = neuron.FInitializeHandler(S(2).subs{:});
-                    % Is the provided function listed as a Neuron class method?
+                    % Is the provided function listed as a NEURON class method?
                     elseif ismethod(self, func)
                         [varargout{1:nargout}] = builtin('subsref', self, S(1:2));
                     % Is this method present in the HOC lookup table, and does it return nothing?
@@ -122,12 +113,12 @@ classdef Session < dynamicprops
                         [varargout{1:nargout}] = self.call_func_hoc(func, "string", S(2).subs{:});
                     else
                         % If none of the above, throw error.
-                        error("'"+string(func)+"': not found; call Neuron.list_functions() " + ...
+                        error("'"+string(func)+"': not found; call n.list_functions() " + ...
                               "to see all available methods and attributes.")
                     end
                 else
                     % If none of the above, throw error.
-                    error("'"+string(func)+"': not found; call Neuron.list_functions() " + ...
+                    error("'"+string(func)+"': not found; call n.list_functions() " + ...
                           "to see all available methods and attributes.")
                 end
             else
@@ -140,7 +131,7 @@ classdef Session < dynamicprops
 
         function varargout = subsref(self, S)
         % Call a top-level variable or function.
-        %   Available functions are displayed using Neuron.list_function().
+        %   Available functions are displayed using NEURON.list_function().
         %
         %   Getting/setting direct top-level variables is possible using:
         %   n = neuron.launch();
@@ -234,18 +225,30 @@ classdef Session < dynamicprops
         % Call function by passing function name (func) to HOC lookup, along with its return type (returntype) and arguments (varargin).
         %   value = call_func_hoc(func, returntype, varargin)
 
+            % Create cell array of string stacks to account for nested calls
+            persistent string_stacks
+            if isempty(string_stacks)
+                string_stacks = {};
+            end
+
+            stack = neuron_api('nrn_create_string_stack');
+            string_stacks{end + 1} = stack;
+
             try
-                [nsecs, nargs] = neuron.stack.push_args(varargin{:});
+                [nsecs, nargs] = neuron.stack.push_args(varargin{:}, stack);
                 neuron_api('nrn_function_call', func, nargs);
                 value = neuron.stack.hoc_pop(returntype);
                 neuron.stack.pop_sections(nsecs);
             catch e
-                value = NaN;
+                neuron_api('nrn_reset_string_stack', stack);  % cleanup
+                string_stacks(end) = [];  % pop
                 warning(e.message);
                 error("'"+string(func)+"': caught error during call to NEURON function.");
-                % state.restore();
             end
-
+            % End function by popping last frame in cell array
+            neuron_api('nrn_reset_string_stack', stack);
+            string_stacks(end) = [];
+            
         end
         function obj = hoc_new_obj(objtype, varargin)
         % Make object by providing object type (objtype) and constructor arguments (varargin).
@@ -308,10 +311,39 @@ classdef Session < dynamicprops
             end
 
         end
-        function value = hoc(str)
-        % Pass string to hoc.
-        %   hoc()
-            neuron_api('nrn_hoc_call', str);
+        function value = hoc(str, varargin)
+        % Pass string to hoc, optionally in a section context.
+        %   hoc(str)
+        %   hoc(str, sec)
+
+            if ~(ischar(str) || (isstring(str) && isscalar(str)))
+                error('hoc expects the first argument to be a char or string scalar.');
+            end
+            str = char(str);
+
+            if nargin == 1
+                neuron_api('nrn_hoc_call', str);
+                value = true;
+                return;
+            end
+
+            if nargin ~= 2
+                error('hoc accepts either 1 argument (str) or 2 arguments (str, sec).');
+            end
+
+            sec = varargin{1};
+            if ~isa(sec, 'neuron.Section')
+                error('hoc optional second argument must be a neuron.Section.');
+            end
+
+            neuron_api('nrn_section_push', sec.get_sec());
+            try
+                neuron_api('nrn_hoc_call', str);
+            catch me
+                neuron_api('nrn_section_pop');
+                rethrow(me);
+            end
+            neuron_api('nrn_section_pop');
             value = true;
         end
         function nrnref = ref(sym)
